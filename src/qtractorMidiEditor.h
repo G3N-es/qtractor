@@ -276,6 +276,13 @@ public:
 	bool keyStep( qtractorScrollView *pScrollView,
 		int iKey, const Qt::KeyboardModifiers& modifiers);
 
+	// Mouse wheel event selection handler.
+	bool wheelSelect(qtractorScrollView *pScrollView,
+		int iDelta, const QPoint& pos);
+
+	// Commit pending step velocity changes.
+	void commitStepVelocity();
+
 	// Lost focus handler.
 	void focusOut(qtractorScrollView *pScrollView);
 
@@ -435,6 +442,7 @@ protected:
 	void resizeEvent(qtractorMidiEvent *pEvent,
 		long iTimeDelta, int iValueDelta,
 		qtractorMidiEditCommand *pEditCommand = nullptr);
+
 
 	// Update event selection rectangle.
 	void updateEvent(qtractorMidiEvent *pEvent);

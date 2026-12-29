@@ -58,6 +58,8 @@
 #include <QComboBox>
 #include <QToolTip>
 
+#include <algorithm>
+
 #if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
 #include <QScreen>
 #endif
@@ -2684,12 +2686,24 @@ qtractorMidiEvent *qtractorMidiEditor::eventAt (
 			}
 			// Do we have a point?
 			if (rect.contains(pos)) {
-				if (pRect)
-					*pRect = rect;
-				pEventAt = pEvent;
-				// Whether event is also selected...
-				if (m_select.findItem(pEventAt))
-					break;
+				if (!bEditView && eventType == qtractorMidiEvent::NOTEON) {
+					// Visual hierarchy: lower velocity is in front (wins)
+					if (pEventAt == nullptr
+						|| pEvent->velocity() < pEventAt->velocity()
+						|| (pEvent->velocity() == pEventAt->velocity()
+							&& m_select.findItem(pEvent))) {
+						if (pRect)
+							*pRect = rect;
+						pEventAt = pEvent;
+					}
+				} else {
+					if (pRect)
+						*pRect = rect;
+					pEventAt = pEvent;
+					// Whether event is also selected...
+					if (m_select.findItem(pEventAt))
+						break;
+				}
 			}
 		}
 		// Maybe next one...
@@ -3878,9 +3892,15 @@ void qtractorMidiEditor::updateDragSelect (
 				m_select.selectItem(pEvent, rectEvent, rectView,
 					bSelect, flags & SelectToggle);
 			} else if (bSelect) {
-				pEventAt    = pEvent;
-				rectViewAt  = rectView;
-				rectEventAt = rectEvent;
+				if (!bEditView && eventType == qtractorMidiEvent::NOTEON
+					&& pEventAt != nullptr
+					&& pEvent->velocity() > pEventAt->velocity()) {
+					// Keep the front-most (lower velocity) event
+				} else {
+					pEventAt    = pEvent;
+					rectViewAt  = rectView;
+					rectEventAt = rectEvent;
+				}
 			}
 		}
 		// Lookup next...
@@ -5405,7 +5425,12 @@ bool qtractorMidiEditor::keyPress ( qtractorScrollView *pScrollView,
 	case Qt::Key_Insert: // Aha, joking :)
 	case Qt::Key_Return:
 		if (m_dragState == DragStep) {
-			executeDragMove(pScrollView, m_posDrag);
+			if (static_cast<qtractorMidiEditEvent *> (pScrollView) == m_pEditEvent
+				&& m_pEditEvent->eventType() == qtractorMidiEvent::NOTEON) {
+				commitStepVelocity();
+			} else {
+				executeDragMove(pScrollView, m_posDrag);
+			}
 		} else {
 			const QPoint& pos = pScrollView->viewportToContents(
 				pScrollView->viewport()->mapFromGlobal(QCursor::pos()));
@@ -5628,9 +5653,169 @@ bool qtractorMidiEditor::keyStep ( qtractorScrollView *pScrollView,
 	// Do our deeds...
 	updateDragMove(pScrollView, pos + m_posStep);
 
+	if (iKey == Qt::Key_Up || iKey == Qt::Key_Down) {
+		m_posDelta.setX(0);
+		m_pEditView->viewport()->update();
+		m_pEditEvent->viewport()->update();
+	}
+
 	return true;
 }
 
+
+// Commit pending step velocity changes.
+void qtractorMidiEditor::commitStepVelocity (void)
+{
+	const int h0 = ((m_pEditEvent->viewport())->height() & ~1);
+	if (h0 < 1)
+		return;
+
+	qtractorMidiEditCommand *pEditCommand
+		= new qtractorMidiEditCommand(m_pMidiClip, tr("velocity"));
+	int iUpdated = 0;
+
+	const qtractorMidiEditSelect::ItemList& items = m_select.items();
+	for (auto iter = items.constBegin(); iter != items.constEnd(); ++iter) {
+		qtractorMidiEvent *pEvent = iter.key();
+		qtractorMidiEditSelect::Item *pItem = iter.value();
+		if ((pItem->flags & 1) && pEvent->type() == qtractorMidiEvent::NOTEON) {
+			const int y = pItem->rectEvent.y();
+			const int iValue = safeValue((128 * (h0 - y)) / h0);
+			if (iValue != int(pEvent->velocity())) {
+				pEditCommand->resizeEventValue(pEvent, iValue);
+				++iUpdated;
+			}
+		}
+	}
+
+	if (iUpdated > 0)
+		execute(pEditCommand);
+	else
+		delete pEditCommand;
+}
+
+
+// Mouse wheel event selection handler.
+bool qtractorMidiEditor::wheelSelect (
+	qtractorScrollView *pScrollView, int iDelta, const QPoint& pos )
+{
+	if (m_pMidiClip == nullptr || iDelta == 0)
+		return false;
+
+	if (static_cast<qtractorMidiEditEvent *> (pScrollView) != m_pEditEvent)
+		return false;
+
+	if (m_pEditEvent->eventType() != qtractorMidiEvent::NOTEON)
+		return false;
+
+	qtractorTimeScale *pTimeScale = timeScale();
+	if (pTimeScale == nullptr)
+		return false;
+
+	qtractorMidiSequence *pSeq = m_pMidiClip->sequence();
+	if (pSeq == nullptr)
+		return false;
+
+	// If currently adjusting velocity via Up/Down keys (DragStep),
+	// commit ONLY the velocity value cleanly without touching event time!
+	if (m_dragState == DragStep) {
+		commitStepVelocity();
+		resetDragState(nullptr);
+	} else if (m_dragState != DragNone) {
+		return false;
+	}
+
+	// Collect all NOTEON events in the sequence...
+	QList<qtractorMidiEvent *> events;
+	for (qtractorMidiEvent *pEvent = pSeq->events().first();
+			pEvent; pEvent = pEvent->next()) {
+		if (pEvent->type() == qtractorMidiEvent::NOTEON)
+			events.append(pEvent);
+	}
+
+	if (events.isEmpty())
+		return false;
+
+	// Sort by onset time ascending; for simultaneous notes (chords),
+	// sort by velocity ascending (front-to-back) and then pitch ascending.
+	std::sort(events.begin(), events.end(),
+		[](const qtractorMidiEvent *a, const qtractorMidiEvent *b) {
+			if (a->time() != b->time())
+				return a->time() < b->time();
+			if (a->velocity() != b->velocity())
+				return a->velocity() < b->velocity();
+			return a->note() < b->note();
+		});
+
+	// Determine target event index...
+	int iIndex = -1;
+	const qtractorMidiEditSelect::ItemList& items = m_select.items();
+	if (items.count() == 1) {
+		iIndex = events.indexOf(items.constBegin().key());
+	}
+
+	if (iIndex >= 0) {
+		// Wheel up (iDelta > 0) -> previous note; wheel down (iDelta < 0) -> next note
+		iIndex += (iDelta > 0 ? -1 : +1);
+		if (iIndex < 0)
+			iIndex = 0;
+		else if (iIndex >= events.size())
+			iIndex = events.size() - 1;
+	} else {
+		// No single selection: find the note closest to mouse cursor X
+		const unsigned long iOffset = offset();
+		qtractorTimeScale::Cursor cursor(pTimeScale);
+		qtractorTimeScale::Node *pNode = cursor.seekFrame(iOffset);
+		const unsigned long t0 = pNode->tickFromFrame(iOffset);
+		const int x0 = pTimeScale->pixelFromFrame(iOffset);
+
+		int iMinDist = -1;
+		for (int i = 0; i < events.size(); ++i) {
+			const unsigned long t1 = t0 + events.at(i)->time();
+			pNode = cursor.seekTick(t1);
+			const int x = pNode->pixelFromTick(t1) - x0;
+			const int dist = qAbs(x - pos.x());
+			if (iMinDist < 0 || dist < iMinDist) {
+				iMinDist = dist;
+				iIndex = i;
+			}
+		}
+	}
+
+	if (iIndex < 0 || iIndex >= events.size())
+		return false;
+
+	qtractorMidiEvent *pTarget = events.at(iIndex);
+
+	// Clean any residual drag state before updating selection...
+	resetDragState(nullptr);
+	clearSelect();
+	selectEvent(pTarget, true);
+	selectionChangeNotify();
+
+	// Ensure focus and visibility in event view...
+	pScrollView->viewport()->setFocus();
+	const qtractorMidiEditSelect::Item *pItem = m_select.findItem(pTarget);
+	if (pItem) {
+		const int marginX = m_pEditView->viewport()->width() >> 2;
+		const QPoint& center = pItem->rectView.center();
+		m_pEditView->updateContentsWidth(pItem->rectView.right() + marginX);
+		m_pEditView->ensureVisible(center.x(), center.y(), marginX, 16);
+	}
+
+	// Audition note & show tooltip feedback...
+	if (m_bSendNotes)
+		m_pEditList->dragNoteOn(pTarget->note(), pTarget->velocity());
+
+	if (isToolTips()) {
+		QToolTip::showText(
+			QCursor::pos(),
+			eventToolTip(pTarget),
+			pScrollView->viewport());
+	}
+
+	return true;
+}
 
 // Focus lost event.
 void qtractorMidiEditor::focusOut ( qtractorScrollView *pScrollView )
@@ -5638,6 +5823,7 @@ void qtractorMidiEditor::focusOut ( qtractorScrollView *pScrollView )
 	if (m_dragState == DragStep && m_pDragStep == pScrollView)
 		resetDragState(pScrollView);
 }
+
 
 
 // end of qtractorMidiEditor.cpp

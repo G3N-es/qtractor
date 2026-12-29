@@ -41,6 +41,8 @@
 
 #include <QStyle>
 
+#include <algorithm>
+
 #ifdef CONFIG_GRADIENT
 #include <QLinearGradient>
 #endif
@@ -561,6 +563,7 @@ void qtractorMidiEditEvent::drawEvents ( QPainter& painter,
 		|| eventType == qtractorMidiEvent::CONTROL14);
 	const int wm = m_pEditor->minEventWidth();
 
+	QList<qtractorMidiEvent *> events;
 	qtractorMidiEvent *pEvent
 		= m_pEditor->seekEvent(pSeq, iTickStart > t0 ? iTickStart - t0 : 0);
 	while (pEvent) {
@@ -573,74 +576,92 @@ void qtractorMidiEditEvent::drawEvents ( QPainter& painter,
 		// Filter event type!...
 		if (pEvent->type() == eventType && t2 >= iTickStart
 			&& (!bEventParam || pEvent->param() == eventParam)) {
-			if (eventType == qtractorMidiEvent::REGPARAM    ||
-				eventType == qtractorMidiEvent::NONREGPARAM ||
-				eventType == qtractorMidiEvent::CONTROL14)
-				y = y0 - (y0 * pEvent->value()) / 16384;
-			else
-			if (eventType == qtractorMidiEvent::PITCHBEND)
-				y = y0 - (y0 * pEvent->pitchBend()) / 8192;
-			else
-			if (eventType == qtractorMidiEvent::PGMCHANGE)
-				y = y0 - (y0 * pEvent->param()) / 128;
-			else
-				y = y0 - (y0 * pEvent->value()) / 128;
-			pNode = cursor.seekTick(t1);
-			x = pNode->pixelFromTick(t1) - dx;
-			pNode = cursor.seekTick(t2);
-			int w1 = (t1 >= t2 && m_pEditor->isClipRecordEx()
-				? m_pEditor->playHeadX()
-				: pNode->pixelFromTick(t2)) - dx - x;
-			if (w1 < wm || !m_pEditor->isNoteDuration() || bDrumMode)
-				w1 = wm;
-			if (eventType == qtractorMidiEvent::NOTEON ||
-				eventType == qtractorMidiEvent::KEYPRESS) {
-				if (m_pEditor->isNoteColor()) {
-					hue = (128 - int(pEvent->note())) << 4;
-					if (m_pEditor->isValueColor())
-						sat = 64 + (int(pEvent->velocity()) >> 1);
-					rgbValue.setHsv(hue, sat, val, alpha);
-				} else if (m_pEditor->isValueColor()) {
-					hue = (128 - int(pEvent->velocity())) << 1;
-					rgbValue.setHsv(hue, sat, val, alpha);
-				}
-			}
-			// Lollipop candy shadow...
-			const QRect rect(x, y, wm, wm);
-			const int ym = (y > y0 - 5 ? -5 : 0); // negative pitch-bend adjust.
-			painter.setPen(rgbFore);
-			painter.setBrush(rgbFore);
-			painter.drawEllipse(rect.adjusted(-1, ym - 1, +1, ym + 1));
-			// Lollipop stick...
-			if (y < y0) {
-				painter.fillRect(x, y, w1, y0 - y, rgbFore);
-				painter.fillRect(x + 1, y + 1, w1 - 4, y0 - y - 2, rgbValue);
-			} else if (y > y0) {
-				painter.fillRect(x, y0, w1, y - y0, rgbFore);
-				painter.fillRect(x + 1, y0 + 1, w1 - 4, y - y0 - 2, rgbValue);
-			} else {
-				painter.fillRect(x, y0 - 2, w1, 4, rgbFore);
-				painter.fillRect(x + 1, y0 - 1, w1 - 4, 2, rgbValue);
-			}
-			// Lollipop candy hilite...
-			painter.setPen(rgbValue);
-			painter.setBrush(rgbValue);
-			painter.drawEllipse(rect.adjusted(0, ym, -2, ym - 2));
-			// Note name...
-			if (m_pEditor->isNoteNames() &&
-				m_pEditor->isNoteDuration() && hs < y0 - y && (
-				eventType == qtractorMidiEvent::NOTEON ||
-				eventType == qtractorMidiEvent::KEYPRESS)) {
-				const QString& sNoteName
-					= m_pEditor->noteName(pEvent->note());
-				painter.setPen(rgbFore.darker(160));
-				painter.drawText(
-					QRect(x + 2, y + 1, w1 - 6, y0 - y),
-					Qt::AlignTop | Qt::AlignLeft, sNoteName);
-				painter.setPen(rgbFore);
-			}
+			events.append(pEvent);
 		}
 		pEvent = pEvent->next();
+	}
+
+	// Sort NOTEON events by velocity descending (higher velocity drawn first = behind)
+	if (eventType == qtractorMidiEvent::NOTEON && events.size() > 1) {
+		std::sort(events.begin(), events.end(),
+			[](const qtractorMidiEvent *a, const qtractorMidiEvent *b) {
+				if (a->velocity() != b->velocity())
+					return a->velocity() > b->velocity();
+				return a->note() > b->note();
+			});
+	}
+
+	for (qtractorMidiEvent *pEv : events) {
+		const unsigned long t1 = t0 + pEv->time();
+		unsigned long t2 = t1 + pEv->duration();
+		if (t2 > iTickEnd2)
+			t2 = iTickEnd2;
+		if (eventType == qtractorMidiEvent::REGPARAM    ||
+			eventType == qtractorMidiEvent::NONREGPARAM ||
+			eventType == qtractorMidiEvent::CONTROL14)
+			y = y0 - (y0 * pEv->value()) / 16384;
+		else
+		if (eventType == qtractorMidiEvent::PITCHBEND)
+			y = y0 - (y0 * pEv->pitchBend()) / 8192;
+		else
+		if (eventType == qtractorMidiEvent::PGMCHANGE)
+			y = y0 - (y0 * pEv->param()) / 128;
+		else
+			y = y0 - (y0 * pEv->value()) / 128;
+		pNode = cursor.seekTick(t1);
+		x = pNode->pixelFromTick(t1) - dx;
+		pNode = cursor.seekTick(t2);
+		int w1 = (t1 >= t2 && m_pEditor->isClipRecordEx()
+			? m_pEditor->playHeadX()
+			: pNode->pixelFromTick(t2)) - dx - x;
+		if (w1 < wm || !m_pEditor->isNoteDuration() || bDrumMode)
+			w1 = wm;
+		if (eventType == qtractorMidiEvent::NOTEON ||
+			eventType == qtractorMidiEvent::KEYPRESS) {
+			if (m_pEditor->isNoteColor()) {
+				hue = (128 - int(pEv->note())) << 4;
+				if (m_pEditor->isValueColor())
+					sat = 64 + (int(pEv->velocity()) >> 1);
+				rgbValue.setHsv(hue, sat, val, alpha);
+			} else if (m_pEditor->isValueColor()) {
+				hue = (128 - int(pEv->velocity())) << 1;
+				rgbValue.setHsv(hue, sat, val, alpha);
+			}
+		}
+		// Lollipop candy shadow...
+		const QRect rect(x, y, wm, wm);
+		const int ym = (y > y0 - 5 ? -5 : 0); // negative pitch-bend adjust.
+		painter.setPen(rgbFore);
+		painter.setBrush(rgbFore);
+		painter.drawEllipse(rect.adjusted(-1, ym - 1, +1, ym + 1));
+		// Lollipop stick...
+		if (y < y0) {
+			painter.fillRect(x, y, w1, y0 - y, rgbFore);
+			painter.fillRect(x + 1, y + 1, w1 - 4, y0 - y - 2, rgbValue);
+		} else if (y > y0) {
+			painter.fillRect(x, y0, w1, y - y0, rgbFore);
+			painter.fillRect(x + 1, y0 + 1, w1 - 4, y - y0 - 2, rgbValue);
+		} else {
+			painter.fillRect(x, y0 - 2, w1, 4, rgbFore);
+			painter.fillRect(x + 1, y0 - 1, w1 - 4, 2, rgbValue);
+		}
+		// Lollipop candy hilite...
+		painter.setPen(rgbValue);
+		painter.setBrush(rgbValue);
+		painter.drawEllipse(rect.adjusted(0, ym, -2, ym - 2));
+		// Note name...
+		if (m_pEditor->isNoteNames() &&
+			m_pEditor->isNoteDuration() && hs < y0 - y && (
+			eventType == qtractorMidiEvent::NOTEON ||
+			eventType == qtractorMidiEvent::KEYPRESS)) {
+			const QString& sNoteName
+				= m_pEditor->noteName(pEv->note());
+			painter.setPen(rgbFore.darker(160));
+			painter.drawText(
+				QRect(x + 2, y + 1, w1 - 6, y0 - y),
+				Qt::AlignTop | Qt::AlignLeft, sNoteName);
+			painter.setPen(rgbFore);
+		}
 	}
 }
 
@@ -801,6 +822,8 @@ void qtractorMidiEditEvent::mouseReleaseEvent ( QMouseEvent *pMouseEvent )
 void qtractorMidiEditEvent::wheelEvent ( QWheelEvent *pWheelEvent )
 {
 	if (pWheelEvent->modifiers() & Qt::ControlModifier) {
+		if (m_eventType == qtractorMidiEvent::NOTEON)
+			m_pEditor->commitStepVelocity();
 		const int delta = pWheelEvent->angleDelta().y();
 		if (delta > 0)
 			m_pEditor->zoomIn();
@@ -814,6 +837,26 @@ void qtractorMidiEditEvent::wheelEvent ( QWheelEvent *pWheelEvent )
 // Trap for help/tool-tip and leave events.
 bool qtractorMidiEditEvent::eventFilter ( QObject *pObject, QEvent *pEvent )
 {
+	if (pObject == qtractorScrollView::viewport()
+		&& pEvent->type() == QEvent::Wheel) {
+		QWheelEvent *pWheelEvent = static_cast<QWheelEvent *> (pEvent);
+		if (pWheelEvent && m_eventType == qtractorMidiEvent::NOTEON
+			&& pWheelEvent->modifiers() == Qt::NoModifier) {
+			int delta = pWheelEvent->angleDelta().y();
+			if (delta == 0)
+				delta = pWheelEvent->angleDelta().x();
+			if (delta != 0) {
+				const QPoint& pos
+					= qtractorScrollView::viewportToContents(
+						pWheelEvent->position().toPoint());
+				if (m_pEditor->wheelSelect(this, delta, pos)) {
+					pWheelEvent->accept();
+					return true;
+				}
+			}
+		}
+	}
+
 	if (m_pEditor->dragMoveFilter(this, pObject, pEvent))
 		return true;
 
